@@ -9,9 +9,28 @@
 const fetch = require('node-fetch');
 const NodeCache = require('node-cache');
 const httpStatus = require('http-status');
+const http = require('http');
+const https = require('https');
 const keepAliveAgent = require('./KeepAliveAgent');
 const { randomUUID: uuidv4 } = require('crypto');
 const cache = new NodeCache();
+
+// Used only for the single retry after a connection reset, so it can never pick a stale pooled socket.
+const freshHttpAgent = new http.Agent({ keepAlive: false });
+const freshHttpsAgent = new https.Agent({ keepAlive: false });
+const freshAgent = (_parsedURL) => _parsedURL.protocol == 'http:' ? freshHttpAgent : freshHttpsAgent;
+
+const RESET_RETRY_METHODS = ['get', 'head'];
+
+const isConnectionReset = (error) => {
+    if (!error) {
+        return false;
+    }
+    if (error.code === 'ECONNRESET') {
+        return true;
+    }
+    return typeof error.message === 'string' && error.message.includes('socket hang up');
+};
 
 const hostMappingString = Buffer.from(process.env.HOST_MAPPING || '', 'base64').toString('utf-8');
 const hostMap = hostMappingString ? JSON.parse(hostMappingString) : null;
@@ -39,6 +58,9 @@ request object
     cacheKey: string / optional
     ttl: seconds
     keepAlive: boolean / optional
+    retryOnReset: boolean / optional — GET/HEAD are retried once on a fresh connection after a connection
+             reset (ECONNRESET / socket hang up). Set true to allow the same for a read-only call made with
+             another method. Never set it for calls that write.
     preCacheCallback: function(object) return for what to cache OR null to skip cache.
 }
 */
@@ -142,7 +164,47 @@ const executeRequest = async (object) => {
     }
 
     let ret = {};
-    let api_response = await fetch(object.url, request);
+    let api_response;
+    try {
+        api_response = await fetch(object.url, request);
+    } catch (error) {
+        if (!isConnectionReset(error)) {
+            throw error;
+        }
+
+        const method = (object.method || 'get').toLowerCase();
+        const replayableBody = object.rawBody === undefined || object.rawBody === null
+            || typeof object.rawBody === 'string' || Buffer.isBuffer(object.rawBody);
+        const canRetry = !object.agent && replayableBody
+            && (RESET_RETRY_METHODS.includes(method) || object.retryOnReset === true);
+
+        let host = 'n/a';
+        try {
+            host = new URL(object.url).host;
+        } catch (urlError) {
+            // keep 'n/a'
+        }
+        const resetLog = `WTM reset method=${method} host=${host} code=${error.code || 'n/a'} requestId: ${object.requestID ? JSON.stringify(object.requestID) : 'n/a'}`;
+
+        if (!canRetry) {
+            if (logger) {
+                logger.info(`${resetLog} attempt=1 outcome=not_retried`);
+            }
+            throw error;
+        }
+
+        try {
+            api_response = await fetch(object.url, { ...request, agent: freshAgent });
+        } catch (retryError) {
+            if (logger) {
+                logger.info(`${resetLog} attempt=2 outcome=retry_failed retryCode=${retryError.code || 'n/a'}`);
+            }
+            throw retryError;
+        }
+        if (logger) {
+            logger.info(`${resetLog} attempt=2 outcome=retry_ok`);
+        }
+    }
     if (api_response) {
         ret.status = api_response.status;
         // Response reading:
